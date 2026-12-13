@@ -57,8 +57,24 @@ local function ClientLocale()
 	return "enUS"
 end
 
+local function NeedsKoreanLocale()
+	if TURTLE_KR_PATCH or TooltipKOR_Items_koKR or TooltipKOR_Objects_koKR then
+		return true
+	end
+	if type(IsAddOnLoaded) == "function" and IsAddOnLoaded("TooltipKOR-TW") then
+		return true
+	end
+	return false
+end
+
 local function IsLocaleRequired(code)
-	return code == "enUS" or code == ClientLocale()
+	if code == "enUS" or code == ClientLocale() then
+		return true
+	end
+	if code == "koKR" and NeedsKoreanLocale() then
+		return true
+	end
+	return false
 end
 
 local function EnsureDB()
@@ -82,6 +98,9 @@ local function EnsureDB()
 	end
 	pfQuestMemoryTrimDB.keepLocales["enUS"] = true
 	pfQuestMemoryTrimDB.keepLocales[ClientLocale()] = true
+	if NeedsKoreanLocale() then
+		pfQuestMemoryTrimDB.keepLocales["koKR"] = true
+	end
 end
 
 local function IsLocaleLoadedInDB(code)
