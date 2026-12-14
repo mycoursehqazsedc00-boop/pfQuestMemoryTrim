@@ -2,7 +2,7 @@
 ## Title: |cff33ffccpf|cffffffffQuest Memory Trim
 ## Notes: Trims unused pfQuest and pfQuest-turtle locale tables on login to free Lua memory, with UI, slash commands, and optional pfUI integration.
 ## Author: Custom
-## Version: 1.0.0
+## Version: 1.2.0
 ## OptionalDeps: pfQuest, pfQuest-turtle, pfUI
 ## SavedVariables: pfQuestMemoryTrimDB
 

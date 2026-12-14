@@ -1,10 +1,23 @@
 -- pfQuestMemoryTrim
 -- Frees ~40-100 MB of Lua memory by trimming unused locale tables from
 -- pfQuest and pfQuest-turtle after login without modifying upstream files.
+-- Opportunistically uses ClassicAPI (C_AddOns, Profiling) and pfUI when loaded.
 -- Strict Lua 5.0 (Vanilla 1.12 safe, zero OnUpdate overhead).
 
 local ADDON_NAME = "pfQuestMemoryTrim"
-local ADDON_VERSION = "1.1.0"
+local ADDON_VERSION = "1.2.0"
+
+if type(C_AddOns) == "table" and type(C_AddOns.GetAddOnMetadata) == "function" then
+	local ok, ver = pcall(C_AddOns.GetAddOnMetadata, ADDON_NAME, "Version")
+	if ok and ver and ver ~= "" then
+		ADDON_VERSION = ver
+	end
+elseif type(GetAddOnMetadata) == "function" then
+	local ok, ver = pcall(GetAddOnMetadata, ADDON_NAME, "Version")
+	if ok and ver and ver ~= "" then
+		ADDON_VERSION = ver
+	end
+end
 
 local ALL_LOCALES = {
 	{ code = "enUS", label = "English (enUS)", required = true },
@@ -30,6 +43,12 @@ local PFDB_CATEGORIES = {
 	"quests",
 	"zones",
 	"professions",
+}
+
+local QUEST_ADDONS = {
+	"pfQuest",
+	"pfQuest-turtle",
+	"pfExtend",
 }
 
 local state = {
@@ -58,7 +77,7 @@ local function ClientLocale()
 end
 
 local function NeedsKoreanLocale()
-	if TURTLE_KR_PATCH or TooltipKOR_Items_koKR or TooltipKOR_Objects_koKR then
+	if TURTLE_KR_PATCH ~= nil then
 		return true
 	end
 	if type(IsAddOnLoaded) == "function" and IsAddOnLoaded("TooltipKOR-TW") then
@@ -68,11 +87,28 @@ local function NeedsKoreanLocale()
 end
 
 local function IsLocaleRequired(code)
-	if code == "enUS" or code == ClientLocale() then
-		return true
-	end
 	if code == "koKR" and NeedsKoreanLocale() then
 		return true
+	end
+	return code == "enUS" or code == ClientLocale()
+end
+
+local function HasClassicAddOnControl()
+	return type(C_AddOns) == "table"
+		and type(C_AddOns.EnableAddOn) == "function"
+		and type(C_AddOns.DisableAddOn) == "function"
+		and type(C_AddOns.SaveAddOns) == "function"
+end
+
+local function IsAddOnEnabledForChar(name)
+	if type(C_AddOns) == "table" and type(C_AddOns.GetAddOnEnableState) == "function" then
+		local ok, st = pcall(C_AddOns.GetAddOnEnableState, name, UnitName("player"))
+		if ok and type(st) == "number" then
+			return st > 0
+		end
+	end
+	if type(IsAddOnLoaded) == "function" then
+		return IsAddOnLoaded(name) and true or false
 	end
 	return false
 end
@@ -98,9 +134,6 @@ local function EnsureDB()
 	end
 	pfQuestMemoryTrimDB.keepLocales["enUS"] = true
 	pfQuestMemoryTrimDB.keepLocales[ClientLocale()] = true
-	if NeedsKoreanLocale() then
-		pfQuestMemoryTrimDB.keepLocales["koKR"] = true
-	end
 end
 
 local function IsLocaleLoadedInDB(code)
@@ -128,16 +161,57 @@ local function GetAddonMemMB(name)
 	return nil
 end
 
+local function GetAddonCPUMs(name)
+	if type(GetAddOnCPUUsage) ~= "function" then
+		return nil
+	end
+	local ok, ms = pcall(GetAddOnCPUUsage, name)
+	if ok and type(ms) == "number" and ms > 0 then
+		return ms
+	end
+	return nil
+end
+
 local function GetPfQuestMemorySummary()
 	if type(UpdateAddOnMemoryUsage) == "function" then
 		pcall(UpdateAddOnMemoryUsage)
 	end
-	local pq = GetAddonMemMB("pfQuest")
-	local pqt = GetAddonMemMB("pfQuest-turtle")
-	if pq and pqt then
-		return string.format("pfQuest: %.2f MB | pfQuest-turtle: %.2f MB", pq, pqt)
-	elseif pq then
-		return string.format("pfQuest: %.2f MB", pq)
+	local parts = {}
+	for i = 1, table.getn(QUEST_ADDONS) do
+		local name = QUEST_ADDONS[i]
+		local mb = GetAddonMemMB(name)
+		if mb then
+			table.insert(parts, string.format("%s: %.2f MB", name, mb))
+		end
+	end
+	if table.getn(parts) > 0 then
+		return table.concat(parts, " | ")
+	end
+	return nil
+end
+
+local function GetPfQuestCPUSummary()
+	if type(GetCVar) ~= "function" or GetCVar("scriptProfile") ~= "1" then
+		return nil
+	end
+	if type(UpdateAddOnCPUUsage) ~= "function" then
+		return nil
+	end
+	pcall(UpdateAddOnCPUUsage)
+	local parts = {}
+	for i = 1, table.getn(QUEST_ADDONS) do
+		local name = QUEST_ADDONS[i]
+		local ms = GetAddonCPUMs(name)
+		if ms then
+			table.insert(parts, string.format("%s: %.1f ms", name, ms))
+		end
+	end
+	local selfMs = GetAddonCPUMs(ADDON_NAME)
+	if selfMs then
+		table.insert(parts, string.format("%s: %.2f ms", ADDON_NAME, selfMs))
+	end
+	if table.getn(parts) > 0 then
+		return table.concat(parts, " | ")
 	end
 	return nil
 end
@@ -260,6 +334,31 @@ local function SetMinimalEnglishOnly()
 	Say(string.format("English-only preset active (trimmed %d table(s), freed %.2f MB).", removed, freedKB / 1024))
 end
 
+local function ToggleQuestSuiteForRaid(enableQuest, includeExtend, doReload)
+	if not HasClassicAddOnControl() then
+		Say("ClassicAPI C_AddOns control is not available.")
+		return false
+	end
+	local player = UnitName("player")
+	local fn = enableQuest and C_AddOns.EnableAddOn or C_AddOns.DisableAddOn
+	pcall(fn, "pfQuest", player)
+	pcall(fn, "pfQuest-turtle", player)
+	if includeExtend ~= nil then
+		local exFn = includeExtend and C_AddOns.EnableAddOn or C_AddOns.DisableAddOn
+		pcall(exFn, "pfExtend", player)
+	elseif not enableQuest then
+		pcall(C_AddOns.DisableAddOn, "pfExtend", player)
+	end
+	pcall(C_AddOns.SaveAddOns)
+	state.needsReload = true
+	if doReload then
+		ReloadUI()
+	else
+		Say((enableQuest and "Quest Mode" or "Raid Mode") .. " queued. Click Reload UI or type /reload.")
+	end
+	return true
+end
+
 -- -------------------------------------------------------------------------
 -- Standalone UI Menu (auto-skins with pfUI if loaded)
 -- -------------------------------------------------------------------------
@@ -282,9 +381,10 @@ local function CreateUI()
 		return state.uiFrame
 	end
 
+	local hasCAddOns = HasClassicAddOnControl()
 	local f = CreateFrame("Frame", "pfQuestMemoryTrimFrame", UIParent)
-	f:SetWidth(368)
-	f:SetHeight(452)
+	f:SetWidth(382)
+	f:SetHeight(hasCAddOns and 504 or 474)
 	f:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
 	f:SetFrameStrata("DIALOG")
 	f:SetBackdrop({
@@ -309,17 +409,17 @@ local function CreateUI()
 	title:SetText("|cff33ffccpfQuest|r Memory Trim v" .. ADDON_VERSION)
 
 	local infoText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	infoText:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -42)
-	infoText:SetWidth(328)
+	infoText:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -40)
+	infoText:SetWidth(342)
 	infoText:SetJustifyH("LEFT")
 	f.infoText = infoText
 
 	local listHeader = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-	listHeader:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -88)
+	listHeader:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -96)
 	listHeader:SetText("Kept Languages (requires /reload to re-load trimmed):")
 
 	f.localeChecks = {}
-	local yOffset = -108
+	local yOffset = -116
 	for i = 1, table.getn(ALL_LOCALES) do
 		local loc = ALL_LOCALES[i]
 		local cb = CreateFrame("CheckButton", "pfQuestMemoryTrimLocaleCB" .. i, f, "UICheckButtonTemplate")
@@ -350,7 +450,7 @@ local function CreateUI()
 	local autoCB = CreateFrame("CheckButton", "pfQuestMemoryTrimAutoCB", f, "UICheckButtonTemplate")
 	autoCB:SetWidth(24)
 	autoCB:SetHeight(24)
-	autoCB:SetPoint("TOPLEFT", f, "TOPLEFT", 20, yOffset - 8)
+	autoCB:SetPoint("TOPLEFT", f, "TOPLEFT", 20, yOffset - 6)
 	getglobal(autoCB:GetName() .. "Text"):SetText("Auto-trim unused locales on login")
 	getglobal(autoCB:GetName() .. "Text"):SetFontObject(GameFontHighlightSmall)
 	autoCB:SetScript("OnClick", function()
@@ -360,10 +460,23 @@ local function CreateUI()
 	end)
 	f.autoCB = autoCB
 
+	local silentCB = CreateFrame("CheckButton", "pfQuestMemoryTrimSilentCB", f, "UICheckButtonTemplate")
+	silentCB:SetWidth(24)
+	silentCB:SetHeight(24)
+	silentCB:SetPoint("TOPLEFT", f, "TOPLEFT", 20, yOffset - 28)
+	getglobal(silentCB:GetName() .. "Text"):SetText("Silent login (hide chat trim message)")
+	getglobal(silentCB:GetName() .. "Text"):SetFontObject(GameFontHighlightSmall)
+	silentCB:SetScript("OnClick", function()
+		EnsureDB()
+		pfQuestMemoryTrimDB.silent = this:GetChecked() and true or false
+		RefreshUI()
+	end)
+	f.silentCB = silentCB
+
 	local pfuiCB = CreateFrame("CheckButton", "pfQuestMemoryTrimPfUICB", f, "UICheckButtonTemplate")
 	pfuiCB:SetWidth(24)
 	pfuiCB:SetHeight(24)
-	pfuiCB:SetPoint("TOPLEFT", f, "TOPLEFT", 20, yOffset - 30)
+	pfuiCB:SetPoint("TOPLEFT", f, "TOPLEFT", 20, yOffset - 50)
 	getglobal(pfuiCB:GetName() .. "Text"):SetText("Add entry in pfUI Settings (Thirdparty)")
 	getglobal(pfuiCB:GetName() .. "Text"):SetFontObject(GameFontHighlightSmall)
 	pfuiCB:SetScript("OnClick", function()
@@ -374,47 +487,86 @@ local function CreateUI()
 	end)
 	f.pfuiCB = pfuiCB
 
-	-- Bottom Buttons (2 rows for clean spacing)
+	-- Bottom Buttons
+	local buttonsToSkin = {}
+
 	local trimBtn = CreateFrame("Button", "pfQuestMemoryTrimNowBtn", f, "UIPanelButtonTemplate")
-	trimBtn:SetWidth(102)
+	trimBtn:SetWidth(106)
 	trimBtn:SetHeight(22)
-	trimBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 20, 44)
+	trimBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 20, hasCAddOns and 72 or 44)
 	trimBtn:SetText("Trim Now")
 	trimBtn:SetScript("OnClick", function()
 		TrimUnusedLocales(true)
 		RefreshUI()
 	end)
+	table.insert(buttonsToSkin, trimBtn)
 
 	local enBtn = CreateFrame("Button", "pfQuestMemoryTrimEnOnlyBtn", f, "UIPanelButtonTemplate")
-	enBtn:SetWidth(102)
+	enBtn:SetWidth(106)
 	enBtn:SetHeight(22)
-	enBtn:SetPoint("LEFT", trimBtn, "RIGHT", 10, 0)
+	enBtn:SetPoint("LEFT", trimBtn, "RIGHT", 12, 0)
 	enBtn:SetText("enUS Only")
 	enBtn:SetScript("OnClick", function()
 		SetMinimalEnglishOnly()
 		RefreshUI()
 	end)
+	table.insert(buttonsToSkin, enBtn)
 
 	local reloadBtn = CreateFrame("Button", "pfQuestMemoryTrimReloadBtn", f, "UIPanelButtonTemplate")
-	reloadBtn:SetWidth(102)
+	reloadBtn:SetWidth(106)
 	reloadBtn:SetHeight(22)
-	reloadBtn:SetPoint("LEFT", enBtn, "RIGHT", 10, 0)
+	reloadBtn:SetPoint("LEFT", enBtn, "RIGHT", 12, 0)
 	reloadBtn:SetText("Reload UI")
 	reloadBtn:SetScript("OnClick", function()
 		ReloadUI()
 	end)
 	f.reloadBtn = reloadBtn
+	table.insert(buttonsToSkin, reloadBtn)
+
+	if hasCAddOns then
+		local modeBtn = CreateFrame("Button", "pfQuestMemoryTrimModeBtn", f, "UIPanelButtonTemplate")
+		modeBtn:SetWidth(164)
+		modeBtn:SetHeight(22)
+		modeBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 20, 44)
+		modeBtn:SetText("Raid Mode (Off)")
+		modeBtn:SetScript("OnClick", function()
+			local pqOn = IsAddOnEnabledForChar("pfQuest")
+			ToggleQuestSuiteForRaid(not pqOn, not pqOn, false)
+			RefreshUI()
+		end)
+		f.modeBtn = modeBtn
+		table.insert(buttonsToSkin, modeBtn)
+
+		local extendBtn = CreateFrame("Button", "pfQuestMemoryTrimExtendBtn", f, "UIPanelButtonTemplate")
+		extendBtn:SetWidth(164)
+		extendBtn:SetHeight(22)
+		extendBtn:SetPoint("LEFT", modeBtn, "RIGHT", 14, 0)
+		extendBtn:SetText("Toggle pfExtend")
+		extendBtn:SetScript("OnClick", function()
+			local exOn = IsAddOnEnabledForChar("pfExtend")
+			local player = UnitName("player")
+			local fn = exOn and C_AddOns.DisableAddOn or C_AddOns.EnableAddOn
+			pcall(fn, "pfExtend", player)
+			pcall(C_AddOns.SaveAddOns)
+			state.needsReload = true
+			Say("pfExtend " .. (exOn and "disabled" or "enabled") .. ". Click Reload UI to apply.")
+			RefreshUI()
+		end)
+		f.extendBtn = extendBtn
+		table.insert(buttonsToSkin, extendBtn)
+	end
 
 	local closeBtn = CreateFrame("Button", "pfQuestMemoryTrimCloseBtn", f, "UIPanelButtonTemplate")
-	closeBtn:SetWidth(102)
+	closeBtn:SetWidth(106)
 	closeBtn:SetHeight(22)
 	closeBtn:SetPoint("BOTTOM", f, "BOTTOM", 0, 14)
 	closeBtn:SetText("Close")
 	closeBtn:SetScript("OnClick", function()
 		f:Hide()
 	end)
+	table.insert(buttonsToSkin, closeBtn)
 
-	SkinWithPfUI(f, { trimBtn, enBtn, reloadBtn, closeBtn })
+	SkinWithPfUI(f, buttonsToSkin)
 
 	state.uiFrame = f
 	return f
@@ -433,7 +585,7 @@ RefreshUI = function()
 		statusLine = statusLine .. "\n|cffcccccc" .. addonMem .. "|r"
 	end
 	if state.needsReload then
-		statusLine = statusLine .. "\n|cffff9900Reload UI required to load newly enabled language(s).|r"
+		statusLine = statusLine .. "\n|cffff9900Reload UI required to apply pending addon/language changes.|r"
 		f.reloadBtn:Enable()
 	else
 		f.reloadBtn:Disable()
@@ -468,7 +620,17 @@ RefreshUI = function()
 	end
 
 	f.autoCB:SetChecked(pfQuestMemoryTrimDB.autoTrim and true or false)
+	f.silentCB:SetChecked(pfQuestMemoryTrimDB.silent and true or false)
 	f.pfuiCB:SetChecked(pfQuestMemoryTrimDB.hookPfUI and true or false)
+
+	if f.modeBtn then
+		local pqOn = IsAddOnEnabledForChar("pfQuest")
+		f.modeBtn:SetText(pqOn and "Raid Mode (Disable pfQ)" or "Quest Mode (Enable pfQ)")
+	end
+	if f.extendBtn then
+		local exOn = IsAddOnEnabledForChar("pfExtend")
+		f.extendBtn:SetText(exOn and "pfExtend: ON (Disable)" or "pfExtend: OFF (Enable)")
+	end
 end
 
 function pfQuestMemoryTrim_ToggleUI()
@@ -508,6 +670,14 @@ local function TryHookPfUI()
 			TrimUnusedLocales(true)
 			RefreshUI()
 		end)
+		if HasClassicAddOnControl() then
+			pfUI.gui.CreateConfig(nil, "Raid Mode", nil, nil, "button", function()
+				ToggleQuestSuiteForRaid(false, false, true)
+			end)
+			pfUI.gui.CreateConfig(nil, "Quest Mode", nil, nil, "button", function()
+				ToggleQuestSuiteForRaid(true, true, true)
+			end)
+		end
 	end)
 
 	if ok then
@@ -526,9 +696,13 @@ local function PrintHelp()
 	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim remove <locale> - Trim and disable a language")
 	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim enonly - Keep only enUS (+ client locale) and trim everything else")
 	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim trim - Trim all disabled languages now")
+	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim raid - Disable pfQuest/pfQuest-turtle/pfExtend + ReloadUI (ClassicAPI)")
+	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim quest - Enable pfQuest/pfQuest-turtle + ReloadUI (ClassicAPI)")
+	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim pfextend [on|off] - Toggle pfExtend (ClassicAPI)")
 	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim auto [on|off] - Toggle auto-trim on login")
+	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim silent [on|off] - Toggle silent login")
 	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim pfui [on|off] - Toggle pfUI Settings entry")
-	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim status - Show current Lua memory and stats")
+	DEFAULT_CHAT_FRAME:AddMessage("  /pfqtrim status - Show Lua memory, addon memory, and CPU (if scriptProfile=1)")
 end
 
 local function PrintLocaleList()
@@ -594,6 +768,34 @@ SlashCmdList["PFQUESTMEMORYTRIM"] = function(msg)
 		TrimUnusedLocales(true)
 		RefreshUI()
 		return
+	elseif cmd == "raid" then
+		ToggleQuestSuiteForRaid(false, false, true)
+		return
+	elseif cmd == "quest" then
+		ToggleQuestSuiteForRaid(true, nil, true)
+		return
+	elseif cmd == "pfextend" then
+		if not HasClassicAddOnControl() then
+			Say("ClassicAPI C_AddOns control is not available.")
+			return
+		end
+		local sub = string.lower(arg or "")
+		local exOn = IsAddOnEnabledForChar("pfExtend")
+		local targetState
+		if sub == "on" then
+			targetState = true
+		elseif sub == "off" then
+			targetState = false
+		else
+			targetState = not exOn
+		end
+		local fn = targetState and C_AddOns.EnableAddOn or C_AddOns.DisableAddOn
+		pcall(fn, "pfExtend", UnitName("player"))
+		pcall(C_AddOns.SaveAddOns)
+		state.needsReload = true
+		Say("pfExtend " .. (targetState and "enabled" or "disabled") .. ". Type /reload to apply.")
+		RefreshUI()
+		return
 	elseif cmd == "auto" then
 		EnsureDB()
 		local sub = string.lower(arg or "")
@@ -605,6 +807,19 @@ SlashCmdList["PFQUESTMEMORYTRIM"] = function(msg)
 			pfQuestMemoryTrimDB.autoTrim = not pfQuestMemoryTrimDB.autoTrim
 		end
 		Say("Auto-trim on login: " .. (pfQuestMemoryTrimDB.autoTrim and "|cff33ff99ON|r" or "|cffff6666OFF|r"))
+		RefreshUI()
+		return
+	elseif cmd == "silent" then
+		EnsureDB()
+		local sub = string.lower(arg or "")
+		if sub == "on" then
+			pfQuestMemoryTrimDB.silent = true
+		elseif sub == "off" then
+			pfQuestMemoryTrimDB.silent = false
+		else
+			pfQuestMemoryTrimDB.silent = not pfQuestMemoryTrimDB.silent
+		end
+		Say("Silent login: " .. (pfQuestMemoryTrimDB.silent and "|cff33ff99ON|r" or "|cffff6666OFF|r"))
 		RefreshUI()
 		return
 	elseif cmd == "pfui" then
@@ -622,14 +837,19 @@ SlashCmdList["PFQUESTMEMORYTRIM"] = function(msg)
 		return
 	elseif cmd == "status" then
 		EnsureDB()
-		Say(string.format("Lua Memory: %.2f MB | AutoTrim=%s | HookPfUI=%s | TrimmedTables=%d",
+		Say(string.format("Lua Memory: %.2f MB | AutoTrim=%s | Silent=%s | HookPfUI=%s | TrimmedTables=%d",
 			gcinfo() / 1024,
 			tostring(pfQuestMemoryTrimDB.autoTrim),
+			tostring(pfQuestMemoryTrimDB.silent),
 			tostring(pfQuestMemoryTrimDB.hookPfUI),
 			state.trimmedCount))
 		local addonMem = GetPfQuestMemorySummary()
 		if addonMem then
-			DEFAULT_CHAT_FRAME:AddMessage("  " .. addonMem)
+			DEFAULT_CHAT_FRAME:AddMessage("  Memory: " .. addonMem)
+		end
+		local cpuSummary = GetPfQuestCPUSummary()
+		if cpuSummary then
+			DEFAULT_CHAT_FRAME:AddMessage("  CPU: " .. cpuSummary)
 		end
 		return
 	end
